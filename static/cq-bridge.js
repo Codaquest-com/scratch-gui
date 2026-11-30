@@ -665,7 +665,7 @@
     window.addEventListener('message', function (event) {
       if (event.origin !== LMS_ORIGIN || event.source !== window.parent) return;
       var data = event.data;
-      if (!data || data.type !== 'cq:save-now' || typeof data.request !== 'string') return;
+      if (!data || data.type !== 'cq:save-now' || !data.request) return;
       saveForCheck(ui).then(function (saved) {
         window.parent.postMessage({ type: 'cq:save-done', request: data.request, saved: saved }, LMS_ORIGIN);
       });

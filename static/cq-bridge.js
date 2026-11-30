@@ -639,6 +639,40 @@
     });
   }
 
+  // ── The Codabox page around the editor ──────────────────────────────────
+  // Codabox shows the editor in a frame beside a Scratch exercise. Its
+  // "Valider" check reads the project the server holds, and an edit reaches
+  // the server only a few seconds after it is made, so a check pressed sooner
+  // judged the copy before it. Before each check Codabox now asks the editor
+  // to save, and waits for this answer. Only Codabox's own origin may ask, and
+  // the editor says it can be asked only once its VM is there, so an older
+  // Codabox, or a page that never asks, waits for nothing.
+
+  /** Resolves once no save is running or queued behind the one that is. */
+  function idle() {
+    return saving ? saving.then(idle) : Promise.resolve();
+  }
+
+  /** True when the server now holds the project as it is on screen. */
+  function saveForCheck(ui) {
+    if (reviewing || opening || !window.ScratchVM) return Promise.resolve(false);
+    if (unsavedChanges) requestSave(ui, 'manual');
+    return idle().then(function () { return !unsavedChanges; });
+  }
+
+  function answerCodabox(ui) {
+    if (window.parent === window) return;
+    window.addEventListener('message', function (event) {
+      if (event.origin !== LMS_ORIGIN || event.source !== window.parent) return;
+      var data = event.data;
+      if (!data || data.type !== 'cq:save-now' || typeof data.request !== 'string') return;
+      saveForCheck(ui).then(function (saved) {
+        window.parent.postMessage({ type: 'cq:save-done', request: data.request, saved: saved }, LMS_ORIGIN);
+      });
+    });
+    window.parent.postMessage({ type: 'cq:bridge-ready' }, LMS_ORIGIN);
+  }
+
   // ── UI: status pill ─────────────────────────────────────────────────────
   // The editor has no menu bar, so the pill floats over the top of the page,
   // centred between the tabs and the stage buttons. It stays out of full screen.
@@ -695,6 +729,7 @@
     waitForVM().then(function (vm) {
       forgetTargetOnForeignLoad(vm);
       watchForChanges(vm, ui);
+      answerCodabox(ui);
     });
     var review = requestedReview();
     if (review) {

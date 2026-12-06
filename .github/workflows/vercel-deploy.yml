@@ -1,0 +1,58 @@
+name: Vercel deploy
+# Builds the editor on a Depot runner and uploads the result to Vercel as a
+# prebuilt production deployment, so Vercel no longer bills a build for it
+# (`git.deploymentEnabled` is off in vercel.json). The Codaquest monorepo ships
+# its platform and website the same way.
+#
+# A newer push replaces a queued run, and a running one is never cancelled, so
+# a burst of merges ends on one deploy of the latest cq-embed.
+on:
+  push:
+    branches: [cq-embed]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  VERCEL_ORG_ID: team_M2hY4tGxD49nQxNyaVlkQKyB
+  VERCEL_PROJECT_ID: prj_nmW80t3Zp4N3nBZAduQsrWfvEil6
+  # Pinned, because `vercel build` decides the shape of what production runs.
+  VERCEL_CLI: vercel@66.6.0
+
+jobs:
+  deploy:
+    name: build on Depot and deploy
+    if: github.ref == 'refs/heads/cq-embed'
+    concurrency:
+      group: vercel-deploy-${{ github.repository }}
+      cancel-in-progress: false
+    runs-on: depot-ubuntu-24.04-4
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Pull the production settings from Vercel
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+        run: npx --yes "$VERCEL_CLI" pull --yes --environment=production --token="$VERCEL_TOKEN"
+
+      # Runs vercel.json's installCommand and buildCommand into .vercel/output.
+      - name: Build the editor
+        run: npx --yes "$VERCEL_CLI" build --prod
+
+      - name: Upload the build to Vercel
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          COMMIT_MESSAGE: ${{ github.event.head_commit.message || '' }}
+        run: |
+          set -euo pipefail
+          meta=(--meta githubCommitSha="$GITHUB_SHA" --meta githubCommitRef=cq-embed
+            --meta githubOrg="$GITHUB_REPOSITORY_OWNER" --meta githubRepo="${GITHUB_REPOSITORY#*/}")
+          subject="${COMMIT_MESSAGE%%$'\n'*}"
+          if [ -n "$subject" ]; then meta+=(--meta githubCommitMessage="${subject:0:200}"); fi
+          url="$(npx --yes "$VERCEL_CLI" deploy --prebuilt --prod --token="$VERCEL_TOKEN" "${meta[@]}")"
+          echo "Deployed ${GITHUB_SHA::7} to ${url}" | tee -a "$GITHUB_STEP_SUMMARY"

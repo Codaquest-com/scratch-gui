@@ -1,26 +1,19 @@
 /**
- * cq-bridge.js — standalone "Save to Codaquest" button for scratch.codaquest.com.
+ * cq-bridge.js — "Sauvegarder dans Codaquest" menu item for scratch.codaquest.com.
  *
- * Drop into the scratch-gui fork at `static/cq-bridge.js` and load it from
- * `src/playground/index.ejs` just before </body>:
+ * Loaded from src/playground/index.ejs as a static <script src="static/cq-bridge.js">.
  *
- *   <script src="<%= htmlWebpackPlugin.options.publicPath %>cq-bridge.js"></script>
+ * Requires the fork to expose the scratch-vm instance on window.ScratchVM.
  *
- * Requires the fork to expose the scratch-vm instance on `window.ScratchVM`.
- * In an unmodified scratch-gui, edit `src/lib/vm-manager-hoc.jsx` (or wherever
- * the VM is constructed) to add:
- *
- *   const vm = new VirtualMachine();
- *   window.ScratchVM = vm;
- *
- * What this does:
- *   - Mounts a floating "Sauvegarder dans Mes projets" button in the page.
- *   - On click, asks scratch-vm for an .sb3 zip blob and POSTs it to the LMS
- *     at https://codabox.codaquest.com/api/projects/scratch-save with
- *     credentials: 'include'. The .codaquest.com Supabase session cookie is
- *     sent automatically because both subdomains share the registrable domain.
- *   - Remembers the LMS-returned project id in localStorage so subsequent
- *     saves update the same row instead of creating duplicates.
+ * Strategy:
+ *   - Watch the DOM for the File ("Fichier") dropdown opening.
+ *   - When it opens, inject a new menu item by cloning className from an
+ *     existing item — picks up Scratch's CSS-module hashed classes for free,
+ *     so the item visually matches (font, color, hover, divider).
+ *   - On click: ask scratch-vm for an .sb3 blob, POST to the LMS, then
+ *     dispatch a mouseup on <body> to trigger the menu's click-outside close.
+ *   - A small transient toast at bottom-right shows progress / errors;
+ *     it's invisible at rest.
  */
 
 (function () {
@@ -29,23 +22,8 @@
   var LMS_ORIGIN = 'https://codabox.codaquest.com';
   var SAVE_URL = LMS_ORIGIN + '/api/projects/scratch-save';
   var STORAGE_KEY = 'cq_scratch_project_id';
-
-  // ── Wait for scratch-vm to be available ─────────────────────────────────
-
-  function waitForVM() {
-    return new Promise(function (resolve) {
-      var tries = 0;
-      var iv = setInterval(function () {
-        if (window.ScratchVM && typeof window.ScratchVM.saveProjectSb3 === 'function') {
-          clearInterval(iv);
-          resolve(window.ScratchVM);
-        } else if (tries++ > 200) {
-          clearInterval(iv);
-          resolve(null);
-        }
-      }, 100);
-    });
-  }
+  var INJECTED_FLAG = 'cqSaveInjected';
+  var ITEM_LABEL_FR = 'Sauvegarder dans Codaquest';
 
   // ── Project title — read from the GUI's redux store, fall back gracefully ─
 
@@ -64,24 +42,53 @@
     return 'Projet Scratch';
   }
 
-  // ── Save flow ───────────────────────────────────────────────────────────
+  // ── Toast (bottom-right, invisible at rest) ─────────────────────────────
 
-  function setStatus(node, msg, kind) {
-    node.textContent = msg;
-    node.dataset.kind = kind || 'idle';
+  function ensureToast() {
+    var toast = document.getElementById('cq-save-toast');
+    if (toast) return toast;
+    var style = document.createElement('style');
+    style.textContent =
+      '#cq-save-toast{position:fixed;bottom:16px;right:16px;z-index:99999;' +
+      'font-family:"Helvetica Neue",Helvetica,Arial,sans-serif;font-size:13px;' +
+      'padding:8px 14px;border-radius:8px;background:#fff;color:#575E75;' +
+      'box-shadow:0 4px 12px rgba(0,0,0,.15);max-width:280px;opacity:0;' +
+      'transition:opacity .2s ease;pointer-events:none;}' +
+      '#cq-save-toast[data-kind="ok"]{background:#4D97FF;color:#fff;}' +
+      '#cq-save-toast[data-kind="error"]{background:#FF661A;color:#fff;}' +
+      '#cq-save-toast[data-kind="progress"]{background:#fff;color:#575E75;}' +
+      '#cq-save-toast[data-visible="1"]{opacity:1;}';
+    document.head.appendChild(style);
+    toast = document.createElement('div');
+    toast.id = 'cq-save-toast';
+    document.body.appendChild(toast);
+    return toast;
   }
 
-  async function save(button, status) {
+  function showToast(msg, kind, persist) {
+    var toast = ensureToast();
+    toast.textContent = msg;
+    toast.dataset.kind = kind || 'progress';
+    toast.dataset.visible = '1';
+    if (toast._timer) clearTimeout(toast._timer);
+    if (!persist) {
+      toast._timer = setTimeout(function () {
+        toast.dataset.visible = '0';
+      }, kind === 'error' ? 5000 : 2500);
+    }
+  }
+
+  // ── Save flow ───────────────────────────────────────────────────────────
+
+  async function save() {
     var vm = window.ScratchVM;
-    if (!vm) {
-      setStatus(status, 'Editeur pas encore prêt', 'error');
+    if (!vm || typeof vm.saveProjectSb3 !== 'function') {
+      showToast('Editeur pas encore prêt', 'error');
       return;
     }
-    button.disabled = true;
-    setStatus(status, 'Sauvegarde…', 'progress');
+    showToast('Sauvegarde…', 'progress', true);
 
     try {
-      // saveProjectSb3 returns a Promise<Blob> in scratch-vm 0.2+.
       var blob = await vm.saveProjectSb3();
       if (!(blob instanceof Blob)) {
         throw new Error('vm.saveProjectSb3() did not return a Blob');
@@ -98,8 +105,7 @@
         body: form,
       });
       if (res.status === 401) {
-        setStatus(status, 'Connecte-toi sur Codaquest pour sauvegarder', 'error');
-        // Clear stale id — the user may have switched accounts.
+        showToast('Connecte-toi sur Codaquest pour sauvegarder', 'error');
         localStorage.removeItem(STORAGE_KEY);
         return;
       }
@@ -109,62 +115,102 @@
         throw new Error(msg);
       }
       var json = await res.json();
-      if (json && json.id) {
-        localStorage.setItem(STORAGE_KEY, json.id);
-      }
-      setStatus(status, 'Sauvegardé dans Mes projets', 'ok');
+      if (json && json.id) localStorage.setItem(STORAGE_KEY, json.id);
+      showToast('Sauvegardé dans Mes projets', 'ok');
     } catch (err) {
-      setStatus(status, 'Echec : ' + (err && err.message ? err.message : err), 'error');
-    } finally {
-      button.disabled = false;
-      setTimeout(function () {
-        if (status.dataset.kind !== 'error') setStatus(status, '', 'idle');
-      }, 4000);
+      showToast('Echec : ' + (err && err.message ? err.message : err), 'error');
     }
   }
 
-  // ── UI: floating button + status pill ───────────────────────────────────
+  // ── Menu injection ──────────────────────────────────────────────────────
 
-  function mountButton() {
-    if (document.getElementById('cq-save-button')) return;
+  // The File dropdown is a <ul class*="menu_menu_..."> rendered inside the
+  // menu-bar item that contains the file icon. Identify it by walking up
+  // from a candidate <ul> to find an <img> whose src looks like the file icon.
+  function isFileMenu(ul) {
+    var parent = ul.parentElement;
+    while (parent && parent !== document.body) {
+      var imgs = parent.querySelectorAll(':scope > img');
+      for (var i = 0; i < imgs.length; i++) {
+        var src = imgs[i].getAttribute('src') || '';
+        if (/icon--file/.test(src) || /file[-_.]/i.test(src)) return true;
+      }
+      parent = parent.parentElement;
+    }
+    return false;
+  }
 
-    var style = document.createElement('style');
-    style.textContent =
-      '#cq-save-wrap{position:fixed;top:12px;right:12px;z-index:99999;display:flex;align-items:center;gap:8px;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;}' +
-      '#cq-save-button{background:#4D97FF;color:#fff;border:0;border-radius:8px;padding:8px 14px;font-weight:600;font-size:14px;cursor:pointer;box-shadow:0 1px 3px rgba(0,0,0,.15);}' +
-      '#cq-save-button:hover:not(:disabled){background:#3a85ee;}' +
-      '#cq-save-button:disabled{opacity:.6;cursor:wait;}' +
-      '#cq-save-status{font-size:13px;padding:4px 10px;border-radius:6px;background:#fff;color:#333;box-shadow:0 1px 3px rgba(0,0,0,.1);max-width:260px;}' +
-      '#cq-save-status:empty{display:none;}' +
-      '#cq-save-status[data-kind="ok"]{background:#e8f6ee;color:#1a7f37;}' +
-      '#cq-save-status[data-kind="error"]{background:#fdecea;color:#a3261a;}' +
-      '#cq-save-status[data-kind="progress"]{background:#eef4ff;color:#1d4ed8;}';
-    document.head.appendChild(style);
+  function injectInto(ul) {
+    if (ul.dataset[INJECTED_FLAG]) return;
 
-    var wrap = document.createElement('div');
-    wrap.id = 'cq-save-wrap';
-    var status = document.createElement('div');
-    status.id = 'cq-save-status';
-    var button = document.createElement('button');
-    button.id = 'cq-save-button';
-    button.type = 'button';
-    button.textContent = 'Sauvegarder dans Mes projets';
-    button.addEventListener('click', function () { save(button, status); });
-    wrap.appendChild(status);
-    wrap.appendChild(button);
-    document.body.appendChild(wrap);
+    // Find the "Save to your computer" item — it's the last item of the
+    // last section in the File menu. We'll insert immediately after it so
+    // our item sits at the bottom of the same section (no extra divider).
+    var items = ul.querySelectorAll('li');
+    if (items.length === 0) return;
+    var template = items[items.length - 1];
+
+    var li = document.createElement('li');
+    // Cloning className gives us all CSS-module hashed classes (menuItem,
+    // hoverable, etc) so styling matches exactly.
+    li.className = template.className;
+    li.textContent = ITEM_LABEL_FR;
+    li.setAttribute('role', 'menuitem');
+    li.dataset.cqSave = '1';
+
+    li.addEventListener('click', function (e) {
+      e.stopPropagation();
+      // Trigger Scratch's click-outside handler so the menu closes, then save.
+      // Menu container listens on document for 'mouseup' with target outside
+      // the <ul>; dispatching mouseup on <body> hits that path.
+      setTimeout(function () {
+        var ev = new MouseEvent('mouseup', {bubbles: true, cancelable: true});
+        document.body.dispatchEvent(ev);
+      }, 0);
+      save();
+    });
+
+    template.parentNode.insertBefore(li, template.nextSibling);
+    ul.dataset[INJECTED_FLAG] = '1';
+  }
+
+  function scan(root) {
+    var lists = (root.querySelectorAll ? root : document).querySelectorAll(
+      'ul[class*="menu_menu"], ul[class*="menu-bar"]'
+    );
+    for (var i = 0; i < lists.length; i++) {
+      var ul = lists[i];
+      if (ul.dataset[INJECTED_FLAG]) continue;
+      if (!isFileMenu(ul)) continue;
+      injectInto(ul);
+    }
+  }
+
+  function startObserver() {
+    var observer = new MutationObserver(function (mutations) {
+      for (var i = 0; i < mutations.length; i++) {
+        var added = mutations[i].addedNodes;
+        for (var j = 0; j < added.length; j++) {
+          var node = added[j];
+          if (node.nodeType !== 1) continue;
+          if (node.tagName === 'UL' && /menu_menu|menu-bar/.test(node.className || '')) {
+            if (isFileMenu(node)) injectInto(node);
+          } else if (node.querySelectorAll) {
+            scan(node);
+          }
+        }
+      }
+    });
+    observer.observe(document.body, {childList: true, subtree: true});
+    // Initial sweep in case the menu is already mounted.
+    scan(document);
   }
 
   // ── Boot ────────────────────────────────────────────────────────────────
 
-  function boot() {
-    mountButton();
-    waitForVM(); // warms up; the click handler re-reads window.ScratchVM
-  }
-
   if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', boot);
+    document.addEventListener('DOMContentLoaded', startObserver);
   } else {
-    boot();
+    startObserver();
   }
 })();

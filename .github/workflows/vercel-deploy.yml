@@ -1,8 +1,9 @@
 name: Vercel deploy
-# Builds the editor on a Depot runner and uploads the result to Vercel as a
-# prebuilt production deployment, so Vercel no longer bills a build for it
-# (`git.deploymentEnabled` is off in vercel.json). The Codaquest monorepo ships
-# its platform and website the same way.
+# Builds the editor on a GitHub runner, free for a public repository, and
+# uploads the result to Vercel as a prebuilt production deployment, so Vercel
+# no longer bills a build for it (`git.deploymentEnabled` is off in
+# vercel.json). A Depot runner never picked this job up: the run of 13 Dec
+# 2026 waited a day and was cancelled.
 #
 # A newer push replaces a queued run, and a running one is never cancelled, so
 # a burst of merges ends on one deploy of the latest cq-embed.
@@ -22,12 +23,12 @@ env:
 
 jobs:
   deploy:
-    name: build on Depot and deploy
+    name: build and deploy
     if: github.ref == 'refs/heads/cq-embed'
     concurrency:
       group: vercel-deploy-${{ github.repository }}
       cancel-in-progress: false
-    runs-on: depot-ubuntu-24.04-4
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4

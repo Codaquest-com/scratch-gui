@@ -12,6 +12,8 @@
  *   that is not known, and the server then makes a new project. An extra project is a nuisance, one written over is lost.
  *   So the editor's own first project must be in before ours is opened, any load that is not ours lets go of the project,
  *   and the answer of a save that was on its way during such a load names nothing.
+ * - Projects are loaded one at a time, because two at once end up on one canvas, and nothing is saved during a load. What
+ *   the child did just before another project takes the canvas is saved first, into the project it belongs to.
  * - Codabox shows the editor in a frame and asks it to save before it checks an exercise.
  */
 (function () {
@@ -31,15 +33,51 @@
 
   var foreignLoads = 0;
 
-  function forgetTargetOnForeignLoad(vm) {
-    var runtime = vm && vm.runtime;
+  var foreignLoading = false;
 
-    if (!runtime) return;
-    runtime.on('PROJECT_LOADED', function () {
-      if (loadingOurProject) return;
-      foreignLoads += 1;
-      setTarget(null);
+  var editor = null;
+
+  var lastLoad = Promise.resolve();
+
+  var loadIntoEditor = null;
+
+  function letGo() {
+    foreignLoads += 1;
+    setTarget(null);
+  }
+
+  function forgetTargetOnForeignLoad(vm) {
+    vm.runtime.on('PROJECT_LOADED', function () {
+      if (!loadingOurProject) letGo();
     });
+  }
+
+  function afterLastLoad(load) {
+    var mine = lastLoad.then(load);
+    lastLoad = mine.catch(function () {});
+
+    return mine;
+  }
+
+  function guardForeignLoads(vm, ui) {
+    loadIntoEditor = vm.loadProject.bind(vm);
+    vm.loadProject = function (input) {
+      return afterLastLoad(async function () {
+        await saveBeforeLoad(ui);
+        var onScreen = vm.runtime.targets[0];
+        foreignLoading = true;
+
+        try {
+          return await loadIntoEditor(input);
+        } catch (err) {
+          if (vm.runtime.targets[0] !== onScreen) letGo();
+          throw err;
+        } finally {
+          foreignLoading = false;
+          scheduleAutosave(ui);
+        }
+      });
+    };
   }
 
   function reviewUrl(projectId, token) {
@@ -266,7 +304,7 @@
       return;
     }
 
-    var vm = await waitForVM();
+    var vm = await editor;
 
     if (!vm) {
       setStatus(status, t('Editeur pas encore prêt', 'Editor not ready yet'), 'error');
@@ -285,13 +323,17 @@
         return;
       }
 
-      loadingOurProject = true;
+      await afterLastLoad(async function () {
+        loadingOurProject = true;
 
-      try {
-        await vm.loadProject(buffer);
-      } finally {
-        loadingOurProject = false;
-      }
+        try {
+          await loadIntoEditor(buffer);
+        } finally {
+          loadingOurProject = false;
+        }
+
+        if (!reviewing) setTarget(projectId);
+      });
 
       if (reviewing) {
         setStatus(status, t('Lecture seule : rien n\'est sauvegardé', 'Read only: nothing is saved'), 'review');
@@ -299,7 +341,6 @@
         return;
       }
 
-      setTarget(projectId);
       var title = res.headers.get('X-Codaquest-Project-Title');
       writeTitle(title ? decodeURIComponent(title) : '');
       setStatus(status, t('Projet chargé', 'Project loaded'), 'ok');
@@ -349,7 +390,7 @@
   function requestSave(ui, trigger) {
     clearTimeout(autosaveTimer);
 
-    if (reviewing || opening) return;
+    if (reviewing || opening || foreignLoading) return;
 
     if (saving) {
       if (saveQueued !== 'manual') saveQueued = trigger;
@@ -357,33 +398,60 @@
       return;
     }
 
-    saving = saveOnce(ui, trigger).then(function () {
+    if (trigger === 'manual') setStatus(ui.status, t('Sauvegarde…', 'Saving…'), 'progress');
+    follow(ui, saveOnce(ui, trigger, takeCanvas()));
+  }
+
+  function follow(ui, save) {
+    var mine = save.then(function (saved) {
+      if (saving !== mine) return saved;
       saving = null;
       var next = saveQueued;
       saveQueued = null;
 
       if (next === 'manual' || (next && unsavedChanges)) requestSave(ui, next);
       else scheduleAutosave(ui);
+
+      return saved;
     });
+
+    saving = mine;
   }
 
-  async function saveOnce(ui, trigger) {
-    var status = ui.status;
-    var vm = window.ScratchVM;
-
-    if (!vm) {
-      setStatus(status, t('Editeur pas encore prêt', 'Editor not ready yet'), 'error');
-
-      return;
-    }
-
-    if (trigger === 'manual') setStatus(status, t('Sauvegarde…', 'Saving…'), 'progress');
+  function takeCanvas() {
     unsavedChanges = false;
-    var loadsAtStart = foreignLoads;
-    var projectId = currentProjectId;
+
+    return {
+      projectId: currentProjectId,
+      loads: foreignLoads,
+      title: readTitle(),
+      file: (async function () { return window.ScratchVM.saveProjectSb3(); })(),
+    };
+  }
+
+  async function saveBeforeLoad(ui) {
+    if (reviewing || opening || !unsavedChanges) return;
+    clearTimeout(autosaveTimer);
+    var canvas = takeCanvas();
+    follow(ui, Promise.resolve(saving).then(function (earlier) {
+      if (earlier && earlier.loads === canvas.loads) canvas.projectId = earlier.projectId;
+
+      return saveOnce(ui, 'auto', canvas);
+    }));
 
     try {
-      var blob = await vm.saveProjectSb3();
+      await canvas.file;
+    } catch (err) {
+      console.warn('Could not save the project before another one was loaded', err);
+    }
+  }
+
+  async function saveOnce(ui, trigger, canvas) {
+    var status = ui.status;
+    var onScreen = function () { return canvas.loads === foreignLoads; };
+
+    try {
+      var blob = await canvas.file;
 
       if (!(blob instanceof Blob)) {
         throw new Error('vm.saveProjectSb3() did not return a Blob');
@@ -391,9 +459,9 @@
 
       var form = new FormData();
       form.append('file', blob, 'project.sb3');
-      form.append('title', readTitle());
+      form.append('title', canvas.title);
 
-      if (projectId) form.append('projectId', projectId);
+      if (canvas.projectId) form.append('projectId', canvas.projectId);
 
       var res = await fetch(SAVE_URL, {
         method: 'POST',
@@ -402,12 +470,15 @@
       });
 
       if (res.status === 401) {
-        markUnsaved();
         autosaveSignedOut = true;
         setStatus(status, t('Connecte-toi sur Codaquest pour sauvegarder', 'Sign in to Codaquest to save'), 'error');
-        setTarget(null);
 
-        return;
+        if (onScreen()) {
+          markUnsaved();
+          setTarget(null);
+        }
+
+        return null;
       }
 
       if (!res.ok) {
@@ -425,31 +496,32 @@
       }
 
       var json = await res.json();
-      var sameCanvas = loadsAtStart === foreignLoads;
+      var savedId = (json && json.id) || canvas.projectId;
 
-      if (sameCanvas && json && json.id) {
-        setTarget(json.id);
-      }
+      if (onScreen()) setTarget(savedId);
 
       autosaveSignedOut = false;
 
-      if (sameCanvas && !unsavedChanges) markSavedInGui();
+      if (onScreen() && !unsavedChanges) markSavedInGui();
 
       var message = json && json.forked ? t('Sauvegardé dans un nouveau projet', 'Saved in a new project')
         : trigger === 'auto' ? t('Sauvegardé automatiquement', 'Saved automatically')
         : t('Sauvegardé dans Mes projets', 'Saved in My projects');
 
       setStatus(status, message, 'ok');
+
+      return { projectId: savedId, loads: canvas.loads };
     } catch (err) {
-      markUnsaved();
+      if (onScreen()) markUnsaved();
       setStatus(status, t('Echec : ', 'Failed: ') + (err && err.message ? err.message : err), 'error');
+
+      return null;
     } finally {
       clearStatusLater(status);
     }
   }
 
   function watchForChanges(vm, ui) {
-    if (!vm) return;
     vm.on('PROJECT_CHANGED', function () {
       if (opening) return;
 
@@ -484,7 +556,7 @@
   }
 
   function saveForCheck(ui) {
-    if (reviewing || opening || !window.ScratchVM) return Promise.resolve(false);
+    if (reviewing || opening || foreignLoading || !window.ScratchVM) return Promise.resolve(false);
 
     if (unsavedChanges) requestSave(ui, 'manual');
 
@@ -555,10 +627,16 @@
 
   function boot() {
     var ui = mountStatus();
-    waitForVM().then(function (vm) {
-      forgetTargetOnForeignLoad(vm);
-      watchForChanges(vm, ui);
+    editor = waitForVM().then(function (vm) {
+      if (vm) {
+        forgetTargetOnForeignLoad(vm);
+        guardForeignLoads(vm, ui);
+        watchForChanges(vm, ui);
+      }
+
       answerCodabox(ui);
+
+      return vm;
     });
     var review = requestedReview();
 
